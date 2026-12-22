@@ -17,6 +17,19 @@ Open **http://localhost:3000** in **Google Chrome** (recommended for native Web 
 
 > **Note:** Requires Node.js 18+ (`npm install` is not required).
 
+## Run in GitHub Codespaces
+
+Use GitHub Codespaces to run this demo "in GitHub" with a browser-exposed port:
+
+1. Click the badge below to open in Codespaces. It will create a Codespace, auto-start the server, and forward port 3000.
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/mathavanmc/claim_portal?quickstart=1)
+
+2. If the server doesn’t start automatically, run: `node server.js` in the Terminal.
+3. Codespaces will auto-forward port 3000 and open the URL in a new browser tab. If not, open the forwarded link that looks like `https://3000-<your-codespace>.app.github.dev`.
+
+If port 3000 is busy in the codespace, run with a different port: `PORT=3001 node server.js` and open the forwarded 3001 link.
+
 ## Synthetic Demo Login Credentials
 
 | Username | Password | Role | Access Scope |

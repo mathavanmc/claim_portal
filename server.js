@@ -585,7 +585,8 @@ const server = http.createServer((req, res) => {
   return serveStatic(urlObj.pathname, res);
 });
 
-server.listen(PORT, '127.0.0.1', () => {
+// Bind to all interfaces so Codespaces/containers can expose the port
+server.listen(PORT, '0.0.0.0', () => {
   console.log(`\n=============================================================`);
   console.log(`  Voice-Native Motor Insurance Claims Assistant (FNOL Demo)`);
   console.log(`  Running locally at:  http://localhost:${PORT}`);

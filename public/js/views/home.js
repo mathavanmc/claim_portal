@@ -223,13 +223,15 @@ export function renderHomeView(ctx) {
               <div class="kv-val mono">${activeClaim ? esc(`${activeClaim.claimId} (${activeClaim.statusLabel})`) : (snapshot.openHistoricalClaims?.length ? esc(`${snapshot.openHistoricalClaims[0].claimId} (${snapshot.openHistoricalClaims[0].status})`) : (policy?.unlocked ? 'No active claims' : '🔒 Locked until OTP verified'))}</div>
             </div>
             ${snapshot.activeHandoff ? `
-              <div style="padding:9px 11px;border-radius:8px;background:${snapshot.activeHandoff.status === 'CONNECTED' ? 'var(--emerald-soft)' : 'var(--amber-soft)'};border:1px solid ${snapshot.activeHandoff.status === 'CONNECTED' ? 'var(--emerald-border)' : 'var(--amber-border)'};font-size:12px">
+              <div style="padding:9px 11px;border-radius:8px;background:${snapshot.activeHandoff.status === 'CONNECTED' ? 'var(--emerald-soft)' : 'var(--amber-soft)'};border:1px solid ${snapshot.activeHandoff.status === 'CONNECTED' ? 'var(--emerald-border)' : 'var(--amber-border)'};font-size:12px;margin-bottom:10px">
                 <strong>Specialist Transfer ${esc(snapshot.activeHandoff.handoffId)}:</strong>
                 ${snapshot.activeHandoff.status === 'CONNECTED' ? `Connected to ${esc(snapshot.activeHandoff.assignedAgent)}` : 'Pending — a live specialist will join shortly.'}
               </div>
-            ` : `
+            ` : ''}
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
               <button class="btn btn-primary btn-sm" data-action="go-tab" data-tab="experience">Open Voice Claims for ${esc(session.policyId)} →</button>
-            `}
+              <button class="btn btn-sm" data-action="go-tab" data-tab="tracking">Track My Claims →</button>
+            </div>
           </div>
         </section>
       `}

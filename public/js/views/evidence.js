@@ -59,7 +59,7 @@ export function renderEvidenceView(ctx) {
           Live proof of policy grounding (RAG), consent &amp; OTP controls, failure resilience, idempotent API execution, auditability, and expected business value.
         </div>
       </div>
-      <button class="btn btn-sm" data-action="go-tab" data-tab="experience">← Back to Voice Claims (D1)</button>
+      <button class="btn btn-sm" data-action="go-tab" data-tab="specialist">← Back to Specialist Console</button>
     </div>
 
     <!-- Live Evaluation Metrics -->

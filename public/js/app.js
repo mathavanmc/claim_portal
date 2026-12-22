@@ -1,10 +1,14 @@
 import { VoiceEngine } from './voice.js';
 import { callAudio } from './audio.js';
+import { WebRTCCallEngine } from './webrtc.js';
 import { renderLoginView } from './views/login.js';
 import { renderHomeView } from './views/home.js';
 import { renderExperienceView, esc } from './views/experience.js';
 import { renderSpecialistView } from './views/specialist.js';
+import { renderCustomersView } from './views/customers.js';
 import { renderEvidenceView } from './views/evidence.js';
+import { renderTrackingView } from './views/tracking.js';
+import { renderApprovalsView } from './views/approvals.js';
 
 const TOKEN_STORAGE_KEY = 'usaa_claims_demo_token';
 
@@ -34,6 +38,19 @@ const state = {
   botUnread: 1,
   botMessages: [],
 
+  // Portal info & Live WebRTC / SSE state
+  portalInfo: null,
+  directoryCustomers: [],
+  specSubTab: 'overview',
+  specQueueFilter: 'ALL',
+  specNotes: {},
+  selectedClaimId: null,
+  claimFilter: 'ALL',
+  activeLiveCallId: null,
+  rtcMediaState: 'idle',
+  rtcMicLevel: 0,
+  sseConnected: false,
+
   // In-App Voice Call & Customer Care modal state
   callModalOpen: false,
   callReason: 'General Claim Help',
@@ -61,6 +78,105 @@ const callModalContent = document.getElementById('callModalContent');
 const softphoneRoot = document.getElementById('softphoneRoot');
 
 let callTimerInterval = null;
+let eventSource = null;
+
+const rtc = new WebRTCCallEngine({
+  sendSignal: (callId, type, payload) =>
+    api(`/api/calls/${callId}/signal`, {
+      method: 'POST',
+      body: JSON.stringify({ type, payload })
+    }),
+  fetchSignals: async (callId) => {
+    const r = await api(`/api/calls/${callId}/signals`);
+    return r.ok ? r.data : { signals: null };
+  },
+  onStatus: (s) => {
+    state.rtcMediaState = s;
+    const badgeEl = document.getElementById('spMediaBadge');
+    if (badgeEl) {
+      badgeEl.textContent =
+        s === 'live' ? '🎙 Live 2-Way Audio' :
+        s === 'requesting_mic' ? '🎤 Requesting Mic…' :
+        s === 'connecting' ? '⟳ Connecting Audio…' :
+        s === 'no_mic' ? 'No Mic (Live Signaling)' :
+        'Standby';
+    }
+  },
+  onLevel: (lvl) => {
+    state.rtcMicLevel = lvl;
+    const bar = document.getElementById('spMicBar');
+    if (bar) bar.style.width = `${lvl}%`;
+  },
+  onError: (msg) => toast(msg, 'warning', 4800)
+});
+
+function connectLiveEvents() {
+  disconnectLiveEvents();
+  if (!state.authToken) return;
+  try {
+    eventSource = new EventSource(`/api/events?token=${encodeURIComponent(state.authToken)}`);
+    eventSource.addEventListener('connected', () => {
+      state.sseConnected = true;
+    });
+    eventSource.addEventListener('call_updated', async (ev) => {
+      const payload = JSON.parse(ev.data || '{}');
+      const call = payload.call;
+      if (!call) return;
+      const prev = state.snapshot?.activeCall?.status;
+      await refreshScopedState();
+      if (call.status === 'RINGING' && state.authUser?.role === 'SPECIALIST') {
+        callAudio.playTone(660, 880, 260, 0.035);
+        toast(`📞 Incoming live call ${call.callId} from ${call.memberName} (${call.policyId})`, 'warning', 6000);
+      } else if (call.status === 'CONNECTED' && prev !== 'CONNECTED') {
+        callAudio.playConnectedChime();
+        state.activeLiveCallId = call.callId;
+        toast(`✓ Connected live on ${call.callId}${call.assignedAgent ? ` with ${call.assignedAgent}` : ''}!`, 'success', 4500);
+      } else if (call.status === 'ENDED') {
+        callAudio.stopRingback();
+        if (rtc.callId === call.callId) rtc.cleanup();
+        if (state.activeLiveCallId === call.callId) state.activeLiveCallId = null;
+        toast(`Call ${call.callId} ended.`, 'info', 3000);
+      }
+      render();
+    });
+    eventSource.addEventListener('handoff_updated', async () => {
+      await refreshScopedState();
+      render();
+    });
+    eventSource.addEventListener('claim_updated', async (ev) => {
+      const payload = JSON.parse(ev.data || '{}');
+      await refreshScopedState();
+      if (payload.claim) {
+        toast(`📋 Claim ${payload.claim.claimId} updated: ${payload.claim.statusLabel}`, 'info', 4500);
+      }
+      render();
+    });
+    eventSource.addEventListener('rtc_signal', (ev) => {
+      const msg = JSON.parse(ev.data || '{}');
+      rtc.handleRemoteSignal(msg);
+    });
+    eventSource.onerror = () => {
+      state.sseConnected = false;
+    };
+  } catch { /* ignore */ }
+}
+
+function disconnectLiveEvents() {
+  if (eventSource) {
+    try { eventSource.close(); } catch { /* ignore */ }
+    eventSource = null;
+  }
+  state.sseConnected = false;
+}
+
+async function refreshScopedState() {
+  if (!state.authUser) return;
+  const r = await api(`/api/state?sessionId=${encodeURIComponent(state.snapshot?.session?.sessionId || '')}`);
+  if (r.ok && r.data.snapshot) {
+    state.snapshot = r.data.snapshot;
+    if (r.data.auditLogs) state.auditLogs = r.data.auditLogs;
+  }
+}
 
 function toast(message, kind = 'info', ms = 4200) {
   const el = document.createElement('div');
@@ -99,14 +215,22 @@ function seedBotGreeting() {
   const first = state.authUser
     ? state.authUser.displayName.replace(' (Synthetic)', '').replace(' (Demo Specialist)', '').split(' ')[0]
     : 'there';
+  const step1Done = state.snapshot?.session?.consent?.status === 'GRANTED' && Boolean(state.snapshot?.session?.auth?.otpVerified);
   state.botMessages = [
     {
       role: 'bot',
-      text: `Hi ${first}! Welcome to USAA Claims Support (simulated demo). Ask me how to file a claim, check claim status, view required photos, or transfer to a live specialist.`,
-      actions: [
-        { label: 'Start Voice Claim', type: 'nav', target: 'experience' },
-        { label: 'Photo Checklist', type: 'ask', prompt: 'What photos do I need to upload?' }
-      ]
+      text: step1Done
+        ? `Hi ${first}! Welcome to USAA Claims Support (simulated demo). Step 1 is complete — ask me how to file a claim, check claim status, view required photos, or transfer to a live specialist.`
+        : `Hi ${first}! I am the USAA Claims Support Bot (an AI assistant, simulated demo). Before I can answer claim or policy questions, please complete **Step 1 — Identity, AI Notice & Consent** (Accept Consent + OTP Verification).`,
+      actions: step1Done
+        ? [
+            { label: 'Start Voice Claim', type: 'nav', target: 'experience' },
+            { label: 'Photo Checklist', type: 'ask', prompt: 'What photos do I need to upload?' }
+          ]
+        : [
+            { label: '✓ Complete Step 1', type: 'step1' },
+            { label: '📞 Call Care', type: 'call' }
+          ]
     }
   ];
   state.botUnread = 1;
@@ -119,7 +243,8 @@ function formatBotText(text) {
 }
 
 function renderChatbot() {
-  if (!state.authUser) {
+  // Support Chatbot is a Customer Portal feature only — hidden for Specialists!
+  if (!state.authUser || state.authUser.role === 'SPECIALIST') {
     chatbotRoot.hidden = true;
     return;
   }
@@ -159,6 +284,19 @@ function renderChatbot() {
       } else if (type === 'call') {
         state.botOpen = false;
         openCallModal();
+      } else if (type === 'step1') {
+        state.botOpen = false;
+        state.tab = 'experience';
+        render();
+        setTimeout(() => {
+          const panel = document.getElementById('stepOnePanel');
+          if (panel) {
+            panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            panel.classList.remove('step1-pulse');
+            void panel.offsetWidth;
+            panel.classList.add('step1-pulse');
+          }
+        }, 60);
       }
     });
   });
@@ -209,16 +347,34 @@ function updateTopbarIndicators() {
   userPill.textContent = `👤 ${state.authUser.displayName.replace(' (Synthetic)', '').replace(' (Demo Specialist)', '')}`;
 
   const isSpec = state.authUser.role === 'SPECIALIST';
+  const btnHomeTab = document.querySelector('.nav-tab[data-tab="home"]');
+  const btnExpTab = document.querySelector('.nav-tab[data-tab="experience"]');
+  const btnTrackTab = document.querySelector('.nav-tab[data-tab="tracking"]');
   const btnSpecTab = document.querySelector('.nav-tab[data-tab="specialist"]');
+  const btnApprTab = document.querySelector('.nav-tab[data-tab="approvals"]');
+  const btnCustTab = document.querySelector('.nav-tab[data-tab="customers"]');
   const btnEvidTab = document.querySelector('.nav-tab[data-tab="evidence"]');
   const btnResetAll = document.getElementById('btnResetAll');
+  const btnTopCallCare = document.getElementById('btnTopCallCare');
+
+  // Strict role separation:
+  // Customer sees ONLY Home, Voice Claims, Track My Claims, Call Care & Support Chat
+  // Specialist sees ONLY Specialist Console, Claims Approval, Customer Directory, Evidence & Controls & Reset
+  if (btnHomeTab) btnHomeTab.hidden = isSpec;
+  if (btnExpTab) btnExpTab.hidden = isSpec;
+  if (btnTrackTab) btnTrackTab.hidden = isSpec;
+  if (btnTopCallCare) btnTopCallCare.hidden = isSpec;
   if (btnSpecTab) btnSpecTab.hidden = !isSpec;
+  if (btnApprTab) btnApprTab.hidden = !isSpec;
+  if (btnCustTab) btnCustTab.hidden = !isSpec;
   if (btnEvidTab) btnEvidTab.hidden = !isSpec;
   if (btnResetAll) btnResetAll.hidden = !isSpec;
 
-  // Enforce member cannot stay on specialist-only tabs
-  if (!isSpec && (state.tab === 'specialist' || state.tab === 'evidence')) {
+  if (!isSpec && ['specialist', 'approvals', 'customers', 'evidence'].includes(state.tab)) {
     state.tab = 'home';
+  }
+  if (isSpec && ['home', 'experience', 'tracking'].includes(state.tab)) {
+    state.tab = 'specialist';
   }
 
   const snap = state.snapshot;
@@ -379,8 +535,22 @@ function syncCallTimer() {
   }
 }
 
+function getCurrentSoftphoneCall() {
+  const all = state.snapshot?.allCalls || [];
+  if (state.activeLiveCallId) {
+    const match = all.find((c) => c.callId === state.activeLiveCallId && c.status !== 'ENDED');
+    if (match) return match;
+  }
+  const active = state.snapshot?.activeCall;
+  if (active && active.status !== 'ENDED') return active;
+  if (state.authUser?.role === 'SPECIALIST') {
+    return all.find((c) => c.status === 'CONNECTED') || null;
+  }
+  return null;
+}
+
 function renderSoftphone() {
-  const call = state.snapshot?.activeCall;
+  const call = getCurrentSoftphoneCall();
   if (!state.authUser || !call || call.status === 'ENDED') {
     softphoneRoot.hidden = true;
     callAudio.stopRingback();
@@ -392,10 +562,17 @@ function renderSoftphone() {
 
   const isRinging = call.status === 'RINGING';
   const isConnected = call.status === 'CONNECTED';
-  const statusLabel = isRinging ? 'Ringing (Simulated)' :
-    isConnected ? 'Connected' :
+  const statusLabel = isRinging ? 'Ringing (Live Queue)' :
+    isConnected ? 'Connected Live' :
     call.status === 'CALLBACK_SCHEDULED' ? 'Callback Scheduled' :
     'Call PIN Ready';
+
+  const mediaText =
+    state.rtcMediaState === 'live' ? '🎙 Live 2-Way Audio' :
+    state.rtcMediaState === 'requesting_mic' ? '🎤 Requesting Mic…' :
+    state.rtcMediaState === 'connecting' ? '⟳ Connecting Audio…' :
+    state.rtcMediaState === 'no_mic' ? 'No Mic (Live Signaling)' :
+    (isRinging ? 'Waiting for Peer…' : 'Audio Ready');
 
   softphoneRoot.innerHTML = `
     <div class="softphone-card" role="region" aria-label="In-App Customer Care Softphone">
@@ -406,13 +583,22 @@ function renderSoftphone() {
         </div>
         <span class="sp-timer" id="spTimer">${isRinging || isConnected ? fmtDuration(state.callTickSec) : esc(call.verifyPin)}</span>
       </div>
-      <div class="sp-title">USAA Claims Customer Care</div>
+      <div class="sp-title">${state.authUser.role === 'SPECIALIST' ? esc(call.memberName) : 'USAA Claims Customer Care'}</div>
       <div class="sp-sub">
         ${esc(call.callId)} · ${esc(call.policyId)}
-        ${isConnected ? `<br/>Agent: <strong>${esc(call.assignedAgent)}</strong>` : ''}
-        ${isRinging ? '<br/>Waiting for specialist to answer (sign in as <code>specialist</code> to answer)' : ''}
+        ${isConnected && call.assignedAgent ? `<br/>Agent: <strong>${esc(call.assignedAgent)}</strong>` : ''}
+        ${isRinging ? `<br/>Ringing live Specialist Portal (<strong>localhost:${esc(state.portalInfo?.specialistPort || 9000)}</strong>)…` : ''}
         ${call.status === 'CALLBACK_SCHEDULED' ? `<br/>Slot: <strong>${esc(call.callbackSlot)}</strong>` : ''}
       </div>
+
+      ${(isRinging || isConnected) ? `
+        <div class="sp-media-row">
+          <span id="spMediaBadge" class="sp-media-badge">${esc(mediaText)}</span>
+        </div>
+        <div class="mic-meter" title="Your live microphone level">
+          <div class="mic-meter-bar" id="spMicBar" style="width:${state.rtcMicLevel}%"></div>
+        </div>
+      ` : ''}
 
       ${call.status === 'PIN_ISSUED' ? `
         <div class="pin-box">PIN ${esc(call.verifyPin)}</div>
@@ -438,6 +624,7 @@ function renderSoftphone() {
   document.getElementById('btnSpMute')?.addEventListener('click', () => {
     state.softphoneMuted = !state.softphoneMuted;
     callAudio.muted = state.softphoneMuted;
+    rtc.setMuted(state.softphoneMuted);
     if (state.softphoneMuted) callAudio.stopRingback();
     renderSoftphone();
   });
@@ -449,7 +636,7 @@ function renderSoftphone() {
   softphoneRoot.querySelectorAll('[data-dtmf]').forEach((kBtn) => {
     kBtn.addEventListener('click', () => {
       callAudio.playDtmf(kBtn.dataset.dtmf);
-      toast(`DTMF tone ${kBtn.dataset.dtmf} sent (simulated)`, 'info', 1400);
+      toast(`DTMF tone ${kBtn.dataset.dtmf} sent`, 'info', 1400);
     });
   });
 }
@@ -479,8 +666,14 @@ async function createCareCall(channel) {
 
   if (channel === 'IN_APP_VOICE') {
     state.callModalOpen = false;
+    state.activeLiveCallId = data.call.callId;
     callAudio.startRingback();
-    toast(`In-app call ${data.call.callId} ringing Customer Care (simulated). Context attached.`, 'success', 4500);
+    toast(`In-app call ${data.call.callId} ringing Specialist Portal (localhost:${state.portalInfo?.specialistPort || 9000})…`, 'success', 4500);
+    render();
+    rtc.startCaller(data.call.callId).catch((err) => {
+      toast(`Audio setup notice: ${err.message}`, 'warning', 4500);
+    });
+    return;
   } else if (channel === 'CALLBACK_REQUEST') {
     state.callModalOpen = false;
     toast(`Callback ${data.call.callId} scheduled for ${state.callbackSlot}.`, 'success', 4500);
@@ -496,15 +689,21 @@ async function answerCareCall(callId) {
     toast(data.message || 'Could not answer call.', 'error');
     return;
   }
+  state.activeLiveCallId = callId;
   callAudio.playConnectedChime();
   state.snapshot = data.snapshot;
   if (data.auditLogs) state.auditLogs = data.auditLogs;
-  toast(`Answered ${callId} — connected with full member context!`, 'success');
+  toast(`Answered ${callId} — starting live 2-way WebRTC audio!`, 'success');
   render();
+  rtc.answerAsCallee(callId).catch((err) => {
+    toast(`Audio setup notice: ${err.message}`, 'warning', 4500);
+  });
 }
 
 async function endCareCall(callId) {
   callAudio.stopRingback();
+  rtc.cleanup();
+  state.activeLiveCallId = null;
   const { ok, data } = await api(`/api/calls/${callId}/end`, { method: 'POST', body: JSON.stringify({}) });
   if (!ok) return;
   state.snapshot = data.snapshot;
@@ -524,7 +723,8 @@ function render() {
       demoCredentials: state.demoCredentials,
       loginError: state.loginError,
       loginUsername: state.loginUsername,
-      showPassword: state.showPassword
+      showPassword: state.showPassword,
+      portalInfo: state.portalInfo
     });
     bindLoginEvents();
     return;
@@ -540,8 +740,14 @@ function render() {
     if (canvas) voice.attachCanvas(canvas);
     const box = document.getElementById('transcriptBox');
     if (box) box.scrollTop = box.scrollHeight;
+  } else if (state.tab === 'tracking') {
+    mainView.innerHTML = renderTrackingView({ ...state });
   } else if (state.tab === 'specialist') {
     mainView.innerHTML = renderSpecialistView({ ...state });
+  } else if (state.tab === 'approvals') {
+    mainView.innerHTML = renderApprovalsView({ ...state });
+  } else if (state.tab === 'customers') {
+    mainView.innerHTML = renderCustomersView({ ...state });
   } else {
     mainView.innerHTML = renderEvidenceView({ ...state });
   }
@@ -591,6 +797,15 @@ function bindViewEvents() {
   document.getElementById('btnHomeCallCare')?.addEventListener('click', () => openCallModal());
   document.getElementById('btnQuickCallCare')?.addEventListener('click', () => openCallModal());
   document.getElementById('btnExpCallCare')?.addEventListener('click', () => openCallModal());
+  document.getElementById('btnJumpStep1')?.addEventListener('click', () => {
+    const panel = document.getElementById('stepOnePanel');
+    if (panel) {
+      panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      panel.classList.remove('step1-pulse');
+      void panel.offsetWidth;
+      panel.classList.add('step1-pulse');
+    }
+  });
   mainView.querySelectorAll('[data-action="answer-call"]').forEach((el) => {
     el.addEventListener('click', () => answerCareCall(el.dataset.callId));
   });
@@ -634,6 +849,56 @@ function bindViewEvents() {
   });
   mainView.querySelectorAll('[data-action="accept-handoff"]').forEach((el) => {
     el.addEventListener('click', () => acceptHandoff(el.dataset.handoffId));
+  });
+  mainView.querySelectorAll('[data-action="set-spec-tab"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.specSubTab = el.dataset.subtab;
+      render();
+    });
+  });
+  mainView.querySelectorAll('[data-action="set-queue-filter"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.specQueueFilter = el.dataset.filter;
+      render();
+    });
+  });
+  mainView.querySelectorAll('[data-action="copy-greeting"]').forEach((el) => {
+    el.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(el.dataset.greeting || '');
+        toast('Opening greeting copied to clipboard.', 'success', 2000);
+      } catch {
+        toast('Could not copy automatically — select text manually.', 'warning', 2400);
+      }
+    });
+  });
+  document.getElementById('specNotesInput')?.addEventListener('input', (e) => {
+    const handoff = (state.snapshot?.allHandoffs || []).find((h) => h.handoffId === state.selectedHandoffId) || state.snapshot?.activeHandoff || state.snapshot?.allHandoffs?.[0];
+    if (handoff) state.specNotes[handoff.handoffId] = e.target.value;
+  });
+
+  // Claims Approval workbench listeners
+  mainView.querySelectorAll('[data-action="select-claim"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.selectedClaimId = el.dataset.claimId;
+      render();
+    });
+  });
+  mainView.querySelectorAll('[data-action="set-claim-filter"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      state.claimFilter = el.dataset.filter;
+      render();
+    });
+  });
+  document.getElementById('decEstimate')?.addEventListener('input', (e) => {
+    const activeClaim = (state.snapshot?.allClaims || []).find((c) => c.claimId === state.selectedClaimId) || state.snapshot?.allClaims?.[0];
+    const ded = activeClaim?.financials?.deductibleApplied ?? 2000;
+    const net = Math.max(0, Math.round((Number(e.target.value) || 0) - ded));
+    const el = document.getElementById('netPayPreview');
+    if (el) el.textContent = `₹${net.toLocaleString('en-IN')}`;
+  });
+  mainView.querySelectorAll('[data-claim-action]').forEach((btn) => {
+    btn.addEventListener('click', () => runClaimAction(btn.dataset.claimId, btn.dataset.claimAction));
   });
   mainView.querySelectorAll('[data-action="toggle-fault"]').forEach((el) => {
     el.addEventListener('click', () => toggleFault(el.dataset.fault));
@@ -696,6 +961,39 @@ function bindViewEvents() {
   });
 }
 
+async function runClaimAction(claimId, action) {
+  const payload = {
+    action,
+    note: document.getElementById('decNote')?.value.trim() || '',
+    estimatedAmount: document.getElementById('decEstimate')?.value,
+    appraisalDate: document.getElementById('apprDate')?.value,
+    appraisalTime: document.getElementById('apprTime')?.value,
+    surveyorName: document.getElementById('apprSurveyor')?.value
+  };
+  const { ok, data } = await api(`/api/claims/${claimId}/action`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  });
+  if (!ok) {
+    toast(data.message || `Could not perform ${action}.`, 'error', 4500);
+    return;
+  }
+  state.snapshot = data.snapshot;
+  if (data.auditLogs) state.auditLogs = data.auditLogs;
+  state.selectedClaimId = claimId;
+  await fetchCustomerDirectory();
+  toast(`✓ ${claimId} updated: ${data.claim.statusLabel}`, 'success', 4200);
+  render();
+}
+
+async function fetchCustomerDirectory() {
+  if (state.authUser?.role !== 'SPECIALIST') return;
+  const r = await api('/api/specialist/customers');
+  if (r.ok) {
+    state.directoryCustomers = r.data.customers || [];
+  }
+}
+
 async function performLogin(username, password) {
   state.loginUsername = username || '';
   state.loginError = '';
@@ -717,7 +1015,7 @@ async function performLogin(username, password) {
   sessionStorage.setItem(TOKEN_STORAGE_KEY, data.token);
   state.demoOtpCode = '';
   state.lastIdempotencyKey = '';
-  state.tab = 'home';
+  state.tab = data.user.role === 'SPECIALIST' ? 'specialist' : 'home';
   // Re-fetch scoped bootstrap so policyholder ONLY receives their own profile & scenario
   const boot = await api('/api/bootstrap');
   if (boot.ok) {
@@ -729,6 +1027,10 @@ async function performLogin(username, password) {
     state.snapshot = data.snapshot;
     state.auditLogs = data.auditLogs || [];
   }
+  if (data.user.role === 'SPECIALIST') {
+    await fetchCustomerDirectory();
+  }
+  connectLiveEvents();
   seedBotGreeting();
   toast(`Welcome to USAA Claims, ${data.user.displayName}!`, 'success');
   render();
@@ -737,9 +1039,12 @@ async function performLogin(username, password) {
 async function performLogout() {
   voice.stopSpeaking();
   callAudio.stopRingback();
+  rtc.cleanup();
+  disconnectLiveEvents();
   await api('/api/logout', { method: 'POST' });
   state.authToken = '';
   state.authUser = null;
+  state.activeLiveCallId = null;
   state.botOpen = false;
   state.callModalOpen = false;
   state.loginError = '';
@@ -750,10 +1055,14 @@ async function performLogout() {
 }
 
 async function bootstrap() {
-  const [credRes, bootRes] = await Promise.all([
+  const [credRes, bootRes, portalRes] = await Promise.all([
     api('/api/auth/demo-credentials'),
-    api('/api/bootstrap')
+    api('/api/bootstrap'),
+    api('/api/portal-info')
   ]);
+  if (portalRes.ok) {
+    state.portalInfo = portalRes.data;
+  }
   if (credRes.ok) {
     state.demoCredentials = credRes.data.credentials || [];
   }
@@ -778,8 +1087,12 @@ async function bootstrap() {
         state.snapshot = scoped.data.snapshot;
         state.auditLogs = scoped.data.auditLogs || [];
       }
+      connectLiveEvents();
       seedBotGreeting();
-      state.tab = 'home';
+      state.tab = me.data.user.role === 'SPECIALIST' ? 'specialist' : 'home';
+      if (me.data.user.role === 'SPECIALIST') {
+        await fetchCustomerDirectory();
+      }
     } else {
       state.authToken = '';
       sessionStorage.removeItem(TOKEN_STORAGE_KEY);
@@ -1033,11 +1346,18 @@ async function runRagExplorer() {
 
 // Topbar navigation listeners
 document.querySelectorAll('.nav-tab').forEach((btn) => {
-  btn.addEventListener('click', () => {
+  btn.addEventListener('click', async () => {
     if (!state.authUser) return;
     const isSpec = state.authUser.role === 'SPECIALIST';
-    if (!isSpec && (btn.dataset.tab === 'specialist' || btn.dataset.tab === 'evidence')) return;
+    if (!isSpec && ['specialist', 'approvals', 'customers', 'evidence'].includes(btn.dataset.tab)) return;
+    if (isSpec && ['home', 'experience', 'tracking'].includes(btn.dataset.tab)) return;
     state.tab = btn.dataset.tab;
+    if (btn.dataset.tab === 'customers') {
+      await fetchCustomerDirectory();
+    }
+    if (btn.dataset.tab === 'tracking' || btn.dataset.tab === 'approvals') {
+      await refreshScopedState();
+    }
     render();
   });
 });

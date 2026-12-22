@@ -205,6 +205,23 @@ export function renderExperienceView(ctx) {
             `).join('')}
           </div>
 
+          ${(session.consent.status !== 'GRANTED' || !session.auth.otpVerified) ? `
+            <div class="step1-gate-banner">
+              <div>
+                <strong>🔒 Step 1 Required Before Proceeding:</strong>
+                <span>
+                  Consent: <strong>${session.consent.status === 'GRANTED' ? '✓ Accepted' : esc(session.consent.status)}</strong> ·
+                  OTP: <strong>${session.auth.otpVerified ? '✓ Verified' : 'Pending'}</strong>
+                </span>
+              </div>
+              <button type="button" class="btn btn-sm btn-amber" id="btnJumpStep1">Complete Step 1 →</button>
+            </div>
+          ` : `
+            <div class="step1-gate-banner done">
+              <span>✓ <strong>Step 1 Complete</strong> — AI Notice acknowledged, Consent granted &amp; OTP verified. You may proceed.</span>
+            </div>
+          `}
+
           <form class="composer" id="chatForm">
             <input
               type="text"
@@ -221,7 +238,7 @@ export function renderExperienceView(ctx) {
       <!-- RIGHT RAIL -->
       <aside class="right-rail">
         <!-- 1. Identity & Consent Gate -->
-        <section class="card">
+        <section class="card" id="stepOnePanel">
           <div class="card-header">
             <h2 class="card-title">1. Identity, AI Notice &amp; Consent</h2>
             <span class="badge ${session.auth.otpVerified ? 'badge-emerald' : 'badge-amber'}">

@@ -1,6 +1,11 @@
 import { esc } from './experience.js';
 
-export function renderLoginView({ demoCredentials = [], loginError = '', loginUsername = '', showPassword = false }) {
+export function renderLoginView({ demoCredentials = [], loginError = '', loginUsername = '', showPassword = false, portalInfo = null }) {
+  const isSpecPortal = portalInfo?.portalType === 'specialist';
+  const filteredCreds = portalInfo
+    ? demoCredentials.filter((c) => (isSpecPortal ? c.role === 'SPECIALIST' : c.role !== 'SPECIALIST'))
+    : demoCredentials;
+  const peerUrl = portalInfo?.peerUrl || '';
   return `
     <div class="login-backdrop">
       <div class="login-shell">
@@ -14,8 +19,8 @@ export function renderLoginView({ demoCredentials = [], loginError = '', loginUs
               </svg>
             </div>
             <div>
-              <div class="login-brand-name">USAA Claims <span class="badge badge-gold">Demo Portal</span></div>
-              <div class="login-brand-sub">Voice-Native Auto Claims Assistant · Simulated Prototype</div>
+              <div class="login-brand-name">USAA Claims <span class="badge ${isSpecPortal ? 'badge-emerald' : 'badge-gold'}">${esc(portalInfo?.label || 'Demo Portal')}</span></div>
+              <div class="login-brand-sub">${isSpecPortal ? `Live Specialist Queue & WebRTC Voice Answering (:${esc(portalInfo?.specialistPort || 9000)})` : `Customer Auto Claims & Live WebRTC Voice (:${esc(portalInfo?.customerPort || 3000)})`}</div>
             </div>
           </div>
 
@@ -78,7 +83,7 @@ export function renderLoginView({ demoCredentials = [], loginError = '', loginUs
           </p>
 
           <div class="creds-list">
-            ${demoCredentials.map((c) => `
+            ${filteredCreds.map((c) => `
               <div class="cred-item">
                 <div class="cred-top">
                   <div>
@@ -103,6 +108,14 @@ export function renderLoginView({ demoCredentials = [], loginError = '', loginUs
               </div>
             `).join('')}
           </div>
+          ${peerUrl ? `
+            <div style="margin-top:14px;padding-top:12px;border-top:1px solid rgba(255,255,255,0.16);font-size:12px;color:rgba(255,255,255,0.82);display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+              <span>${isSpecPortal ? 'Are you a policyholder?' : 'Are you a claims specialist?'}</span>
+              <a href="${esc(peerUrl)}" style="color:#fef3c7;font-weight:700;text-decoration:none">
+                ${isSpecPortal ? 'Open Customer Portal →' : 'Open Specialist Portal →'}
+              </a>
+            </div>
+          ` : ''}
         </aside>
       </div>
     </div>

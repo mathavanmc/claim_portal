@@ -5,17 +5,21 @@ const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
 
-const { listPublicProfiles, getPolicyById } = require('./data/policies');
+const { POLICIES, listPublicProfiles, getPolicyById } = require('./data/policies');
 const { SCENARIOS } = require('./data/scenarios');
 const { retrievePolicyEvidence } = require('./lib/ragEngine');
 const { handleTurn } = require('./lib/orchestrator');
 const { Store } = require('./lib/store');
 const { authenticate, getSessionUser, logout, listDemoCredentials } = require('./lib/auth');
 const { answerSupportMessage } = require('./lib/supportBot');
+const { RtcHub } = require('./lib/rtcSignaling');
 
 const PORT = Number(process.env.PORT || 3000);
+const SPECIALIST_PORT = Number(process.env.SPECIALIST_PORT || 9000);
+let actualSpecialistPort = SPECIALIST_PORT;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const store = new Store();
+const rtcHub = new RtcHub();
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -94,6 +98,7 @@ function scopeSnapshotForUser(snapshot, user) {
   if (!user || user.role === 'SPECIALIST') return snapshot;
   const ownHandoffs = (snapshot.allHandoffs || []).filter((h) => h.customer?.policyId === user.policyId);
   const ownCalls = (snapshot.allCalls || []).filter((c) => c.policyId === user.policyId);
+  const ownClaims = (snapshot.allClaims || []).filter((c) => c.policyId === user.policyId);
   return {
     ...snapshot,
     allHandoffs: ownHandoffs,
@@ -101,7 +106,8 @@ function scopeSnapshotForUser(snapshot, user) {
       ? snapshot.activeHandoff
       : (ownHandoffs[0] || null),
     allCalls: ownCalls,
-    activeCall: ownCalls.find((c) => c.status !== 'ENDED') || null
+    activeCall: ownCalls.find((c) => c.status !== 'ENDED') || null,
+    allClaims: ownClaims
   };
 }
 
@@ -155,8 +161,27 @@ async function handleApi(req, res, urlObj) {
       const existingMem = store.sessions.get(memberSessionId);
       let session;
       if (auth.user.role !== 'SPECIALIST' && existingMem && existingMem.policyId === auth.user.policyId) {
-        // Preserve the member's own in-progress claim/handoff session across re-login
-        session = existingMem;
+        // Re-require fresh Step 1 Consent & OTP verification on every new login,
+        // and start a fresh handoff slot so new transfers ALWAYS capture the live session!
+        const prevClaimId = existingMem.activeClaimId;
+        const scenario = SCENARIOS.find((s) => s.id === auth.user.defaultScenarioId);
+        session = store.resetSession(memberSessionId, auth.user.policyId);
+        session.scenarioId = scenario ? scenario.id : 'scenario-a';
+        session.activeClaimId = prevClaimId;
+        session.handoffId = null;
+        const policy = getPolicyById(auth.user.policyId);
+        session.transcript.push({
+          id: `MSG-INIT-${Date.now()}`,
+          role: 'assistant',
+          tag: 'AI_DISCLOSURE',
+          statusBadge: 'AI Assistant · Step 1 Pending',
+          timestamp: new Date().toISOString(),
+          text: `Hello ${auth.user.displayName.replace(' (Synthetic)', '').replace(' (Demo Specialist)', '')} — I am your USAA Claims AI voice assistant (simulated demo with no real personal data). Before we proceed with ${policy ? policy.policyId : auth.user.policyId}, please complete Step 1: accept Consent and verify your OTP in Panel 1 on the right.`
+        });
+        session.lastAssistantMessage = session.transcript[0].text;
+        if (scenario && scenario.id === 'scenario-c') {
+          session.fnol.incidentType = 'EXISTING_CLAIM_FOLLOWUP';
+        }
       } else {
         const scenario = SCENARIOS.find((s) => s.id === auth.user.defaultScenarioId);
         session = store.resetSession(memberSessionId, auth.user.policyId);
@@ -255,6 +280,35 @@ async function handleApi(req, res, urlObj) {
       return sendJson(res, 200, { auditLogs: store.auditLogs });
     }
 
+    // Specialist-only read-only Customer & Claims Directory
+    if (method === 'GET' && pathname === '/api/specialist/customers') {
+      if (!authUser || authUser.role !== 'SPECIALIST') {
+        return sendJson(res, 403, { error: 'FORBIDDEN_SPECIALIST_ONLY', message: 'Customer directory is restricted to Claims Specialists.' });
+      }
+      const allClaims = Array.from(store.claims.values());
+      const allHandoffs = Array.from(store.handoffs.values());
+      const customers = POLICIES.map((p) => {
+        const memClaims = allClaims.filter((c) => c.policyId === p.policyId);
+        const memHandoffs = allHandoffs.filter((h) => h.customer?.policyId === p.policyId);
+        const memCalls = Array.from(store.calls.values()).filter((c) => c.policyId === p.policyId);
+        return {
+          policyId: p.policyId,
+          policyVersion: p.policyVersion,
+          status: p.status,
+          effectiveDate: p.effectiveDate,
+          expiryDate: p.expiryDate,
+          customer: p.customer,
+          structured: p.structured,
+          claimHistory: p.claimHistory,
+          activeClaims: memClaims,
+          handoffCount: memHandoffs.length,
+          openHandoffs: memHandoffs.filter((h) => h.status !== 'CONNECTED').length,
+          callCount: memCalls.length
+        };
+      });
+      return sendJson(res, 200, { customers });
+    }
+
     // Switch scenario / policy & reset session
     if (method === 'POST' && pathname === '/api/session/switch') {
       const body = await readJsonBody(req);
@@ -325,35 +379,35 @@ async function handleApi(req, res, urlObj) {
     // Consent
     if (method === 'POST' && pathname === '/api/consent') {
       const body = await readJsonBody(req);
-      const session = store.getOrCreateSession(body.sessionId || store.defaultSessionId);
+      const session = store.getOrCreateSession(resolveSessionIdForUser(authUser, body.sessionId));
       const consent = store.recordConsent(session, body.decision === 'DECLINED' ? 'DECLINED' : 'GRANTED');
       return sendJson(res, 200, {
         consent,
-        snapshot: store.getSnapshot(session.sessionId),
-        auditLogs: store.auditLogs
+        snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
+        auditLogs: isSpecialist(authUser) ? store.auditLogs : []
       });
     }
 
     // OTP send & verify
     if (method === 'POST' && pathname === '/api/auth/otp') {
       const body = await readJsonBody(req);
-      const session = store.getOrCreateSession(body.sessionId || store.defaultSessionId);
+      const session = store.getOrCreateSession(resolveSessionIdForUser(authUser, body.sessionId));
       const resOtp = store.sendOtp(session);
       return sendJson(res, 200, {
         ...resOtp,
-        snapshot: store.getSnapshot(session.sessionId),
-        auditLogs: store.auditLogs
+        snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
+        auditLogs: isSpecialist(authUser) ? store.auditLogs : []
       });
     }
 
     if (method === 'POST' && pathname === '/api/auth/verify') {
       const body = await readJsonBody(req);
-      const session = store.getOrCreateSession(body.sessionId || store.defaultSessionId);
+      const session = store.getOrCreateSession(resolveSessionIdForUser(authUser, body.sessionId));
       const resVerify = store.verifyOtp(session, body.code);
       return sendJson(res, resVerify.verified ? 200 : 401, {
         ...resVerify,
-        snapshot: store.getSnapshot(session.sessionId),
-        auditLogs: store.auditLogs
+        snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
+        auditLogs: isSpecialist(authUser) ? store.auditLogs : []
       });
     }
 
@@ -416,23 +470,58 @@ async function handleApi(req, res, urlObj) {
     // Conversation turn
     if (method === 'POST' && pathname === '/api/chat/turn') {
       const body = await readJsonBody(req);
-      const session = store.getOrCreateSession(body.sessionId || store.defaultSessionId);
+      const session = store.getOrCreateSession(resolveSessionIdForUser(authUser, body.sessionId));
       const out = handleTurn(store, session, body.text, {
         interrupt: Boolean(body.interrupt),
         inputMode: body.inputMode || 'text'
       });
-      return sendJson(res, out.error ? 400 : 200, { ...out, auditLogs: store.auditLogs });
+      return sendJson(res, out.error ? 400 : 200, {
+        ...out,
+        snapshot: scopeSnapshotForUser(out.snapshot, authUser),
+        auditLogs: isSpecialist(authUser) ? store.auditLogs : []
+      });
     }
 
     // Direct FNOL claim creation with Idempotency-Key
     if (method === 'POST' && pathname === '/api/claims/fnol') {
       const body = await readJsonBody(req);
-      const session = store.getOrCreateSession(body.sessionId || store.defaultSessionId);
+      const session = store.getOrCreateSession(resolveSessionIdForUser(authUser, body.sessionId));
       const idempotencyKey = req.headers['idempotency-key'] || body.idempotencyKey || null;
       const result = store.createClaim(session, body, idempotencyKey);
+      if (result.ok && result.claim) {
+        rtcHub.broadcastScoped('claim_updated', result.claim.policyId, { claim: result.claim });
+      }
       return sendJson(res, result.statusCode, {
         ...result.body,
-        snapshot: store.getSnapshot(session.sessionId),
+        snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
+        auditLogs: isSpecialist(authUser) ? store.auditLogs : []
+      });
+    }
+
+    // List all claims (strictly scoped by role)
+    if (method === 'GET' && pathname === '/api/claims') {
+      const all = Array.from(store.claims.values()).sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+      const scoped = authUser && authUser.role !== 'SPECIALIST'
+        ? all.filter((c) => c.policyId === authUser.policyId)
+        : all;
+      return sendJson(res, 200, { claims: scoped });
+    }
+
+    // Specialist-only claim lifecycle & human approval actions (AI never approves!)
+    const claimActionMatch = pathname.match(/^\/api\/claims\/([A-Za-z0-9-]+)\/action$/);
+    if (method === 'POST' && claimActionMatch) {
+      if (!authUser || authUser.role !== 'SPECIALIST') {
+        return sendJson(res, 403, { error: 'FORBIDDEN_SPECIALIST_ONLY', message: 'Only a human Claims Specialist can approve, reject, book appraisal, or settle a claim.' });
+      }
+      const body = await readJsonBody(req);
+      const resAct = store.applyClaimAction(claimActionMatch[1], body.action, body, authUser.displayName);
+      if (!resAct.ok) {
+        return sendJson(res, resAct.statusCode, resAct.body);
+      }
+      rtcHub.broadcastScoped('claim_updated', resAct.claim.policyId, { claim: resAct.claim });
+      return sendJson(res, 200, {
+        claim: resAct.claim,
+        snapshot: store.getSnapshot(resAct.claim.sessionId || store.defaultSessionId),
         auditLogs: store.auditLogs
       });
     }
@@ -458,10 +547,14 @@ async function handleApi(req, res, urlObj) {
       const body = await readJsonBody(req);
       const session = store.getOrCreateSession(body.sessionId || store.defaultSessionId);
       const result = store.uploadPhotos(session, claimId, body.files || []);
+      if (result.ok && store.claims.has(claimId)) {
+        const updatedClaim = store.claims.get(claimId);
+        rtcHub.broadcastScoped('claim_updated', updatedClaim.policyId, { claim: updatedClaim });
+      }
       return sendJson(res, result.statusCode, {
         ...result.body,
-        snapshot: store.getSnapshot(session.sessionId),
-        auditLogs: store.auditLogs
+        snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
+        auditLogs: isSpecialist(authUser) ? store.auditLogs : []
       });
     }
 
@@ -475,6 +568,45 @@ async function handleApi(req, res, urlObj) {
         return sendJson(res, 403, { error: 'FORBIDDEN_OTHER_CLAIM', message: 'You can only view your own claims.' });
       }
       return sendJson(res, 200, { claim, uploads: store.uploads.get(claimId) || [] });
+    }
+
+    // Portal metadata (identifies Customer :3000 vs Specialist :9000/9001)
+    if (method === 'GET' && pathname === '/api/portal-info') {
+      const activePort = Number(req.socket.localPort || PORT);
+      const isSpecPortal = activePort === actualSpecialistPort;
+      return sendJson(res, 200, {
+        port: activePort,
+        customerPort: PORT,
+        specialistPort: actualSpecialistPort,
+        portalType: isSpecPortal ? 'specialist' : 'customer',
+        label: isSpecPortal ? `Specialist Portal (:${actualSpecialistPort})` : `Customer Portal (:${PORT})`,
+        peerUrl: isSpecPortal ? `http://localhost:${PORT}` : `http://localhost:${actualSpecialistPort}`
+      });
+    }
+
+    // Real-time Server-Sent Events (SSE) stream for live call sync & WebRTC signaling
+    if (method === 'GET' && pathname === '/api/events') {
+      const token = urlObj.searchParams.get('token') || req.headers['authorization'];
+      const user = getSessionUser(token);
+      if (!user) {
+        return sendJson(res, 401, { error: 'NOT_AUTHENTICATED' });
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no'
+      });
+      res.write(`event: connected\ndata: ${JSON.stringify({ role: user.role, policyId: user.policyId })}\n\n`);
+      const removeClient = rtcHub.addClient(res, user);
+      const keepAlive = setInterval(() => {
+        try { res.write(': ping\n\n'); } catch { /* ignore */ }
+      }, 15000);
+      res.on('close', () => {
+        clearInterval(keepAlive);
+        removeClient();
+      });
+      return;
     }
 
     // In-App Voice Call / Callback / Toll-Free PIN endpoints
@@ -491,12 +623,38 @@ async function handleApi(req, res, urlObj) {
       const sid = resolveSessionIdForUser(authUser, body.sessionId);
       const session = store.getOrCreateSession(sid);
       const { call, handoff } = store.createCall(session, body, authUser);
+      rtcHub.broadcastScoped('call_updated', call.policyId, { call });
+      rtcHub.broadcastScoped('handoff_updated', call.policyId, { handoff });
       return sendJson(res, 201, {
         call,
         handoff,
         snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
         auditLogs: isSpecialist(authUser) || !authUser ? store.auditLogs : []
       });
+    }
+
+    // WebRTC signaling relay (offer / answer / ICE candidate) & buffered fetch
+    const sigMatch = pathname.match(/^\/api\/calls\/([A-Za-z0-9-]+)\/signal$/);
+    if (method === 'POST' && sigMatch) {
+      const call = store.calls.get(sigMatch[1]);
+      if (!call) return sendJson(res, 404, { error: 'CALL_NOT_FOUND' });
+      if (isMemberPolicyForbidden(authUser, call.policyId)) {
+        return sendJson(res, 403, { error: 'FORBIDDEN_OTHER_CALL' });
+      }
+      const body = await readJsonBody(req);
+      const fromRole = authUser ? authUser.role : 'POLICYHOLDER';
+      rtcHub.saveAndRelaySignal(call.callId, call.policyId, fromRole, body.type, body.payload);
+      return sendJson(res, 200, { ok: true });
+    }
+
+    const sigGetMatch = pathname.match(/^\/api\/calls\/([A-Za-z0-9-]+)\/signals$/);
+    if (method === 'GET' && sigGetMatch) {
+      const call = store.calls.get(sigGetMatch[1]);
+      if (!call) return sendJson(res, 404, { error: 'CALL_NOT_FOUND' });
+      if (isMemberPolicyForbidden(authUser, call.policyId)) {
+        return sendJson(res, 403, { error: 'FORBIDDEN_OTHER_CALL' });
+      }
+      return sendJson(res, 200, { signals: rtcHub.getSignals(call.callId) });
     }
 
     const answerMatch = pathname.match(/^\/api\/calls\/([A-Za-z0-9-]+)\/answer$/);
@@ -506,6 +664,10 @@ async function handleApi(req, res, urlObj) {
       }
       const call = store.answerCall(answerMatch[1], authUser ? authUser.displayName : undefined);
       if (!call) return sendJson(res, 404, { error: 'CALL_NOT_FOUND' });
+      rtcHub.broadcastScoped('call_updated', call.policyId, { call });
+      if (call.handoffId) {
+        rtcHub.broadcastScoped('handoff_updated', call.policyId, { handoff: store.handoffs.get(call.handoffId) });
+      }
       return sendJson(res, 200, {
         call,
         snapshot: store.getSnapshot(call.sessionId),
@@ -521,6 +683,8 @@ async function handleApi(req, res, urlObj) {
         return sendJson(res, 403, { error: 'FORBIDDEN_OTHER_CALL', message: 'You can only end your own call.' });
       }
       const call = store.endCall(endMatch[1], authUser ? authUser.role : 'USER');
+      rtcHub.broadcastScoped('call_updated', call.policyId, { call });
+      rtcHub.clearCall(call.callId);
       const sid = resolveSessionIdForUser(authUser, call.sessionId);
       return sendJson(res, 200, {
         call,
@@ -534,6 +698,7 @@ async function handleApi(req, res, urlObj) {
       const body = await readJsonBody(req);
       const session = store.getOrCreateSession(resolveSessionIdForUser(authUser, body.sessionId));
       const handoff = store.createHandoff(session, body.reasonCode || 'EXPLICIT_CUSTOMER_REQUEST', body.reasonText || 'Manual transfer button clicked.');
+      rtcHub.broadcastScoped('handoff_updated', session.policyId, { handoff });
       return sendJson(res, 200, {
         handoff,
         snapshot: scopeSnapshotForUser(store.getSnapshot(session.sessionId), authUser),
@@ -550,6 +715,7 @@ async function handleApi(req, res, urlObj) {
       const body = await readJsonBody(req);
       const handoff = store.acceptHandoff(handoffId, body.agentName);
       if (!handoff) return sendJson(res, 404, { error: 'HANDOFF_NOT_FOUND' });
+      rtcHub.broadcastScoped('handoff_updated', handoff.customer?.policyId, { handoff });
       return sendJson(res, 200, {
         handoff,
         snapshot: store.getSnapshot(body.sessionId || handoff.sessionId),
@@ -577,19 +743,39 @@ async function handleApi(req, res, urlObj) {
   }
 }
 
-const server = http.createServer((req, res) => {
+const requestHandler = (req, res) => {
   const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   if (urlObj.pathname.startsWith('/api/')) {
     return handleApi(req, res, urlObj);
   }
   return serveStatic(urlObj.pathname, res);
-});
+};
 
-// Bind to all interfaces so Codespaces/containers can expose the port
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n=============================================================`);
-  console.log(`  Voice-Native Motor Insurance Claims Assistant (FNOL Demo)`);
-  console.log(`  Running locally at:  http://localhost:${PORT}`);
-  console.log(`  Synthetic data only · Zero real personal information`);
-  console.log(`=============================================================\n`);
+const customerServer = http.createServer(requestHandler);
+const specialistServer = http.createServer(requestHandler);
+
+let startedCount = 0;
+function logReady() {
+  startedCount += 1;
+  if (startedCount === 2) {
+    console.log(`\n==================================================================`);
+    console.log(`  USAA Claims — Dual-Port Live Voice Server Ready (Shared State)`);
+    console.log(`  Customer Portal:    http://localhost:${PORT}`);
+    console.log(`  Specialist Portal:  http://localhost:${actualSpecialistPort}` + (actualSpecialistPort !== SPECIALIST_PORT ? `  (port ${SPECIALIST_PORT} was busy)` : ''));
+    console.log(`  Live 2-way WebRTC audio + instant SSE call sync enabled`);
+    console.log(`  Synthetic data only · Zero real personal information`);
+    console.log(`==================================================================\n`);
+  }
+}
+
+customerServer.listen(PORT, '127.0.0.1', logReady);
+specialistServer.on('error', (err) => {
+  if (err.code === 'EADDRINUSE' && actualSpecialistPort === SPECIALIST_PORT) {
+    actualSpecialistPort = SPECIALIST_PORT + 1;
+    console.log(`Note: Port ${SPECIALIST_PORT} is already in use by another app. Starting Specialist Portal on port ${actualSpecialistPort}...`);
+    specialistServer.listen(actualSpecialistPort, '127.0.0.1', logReady);
+  } else {
+    console.error('Specialist server error:', err);
+  }
 });
+specialistServer.listen(SPECIALIST_PORT, '127.0.0.1', logReady);

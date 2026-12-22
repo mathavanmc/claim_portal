@@ -1,0 +1,15 @@
+{
+  "name": "voice-claims-assistant",
+  "version": "1.0.0",
+  "description": "Local Voice-Native Motor Insurance Claims Assistant (FNOL) — D1 Voice Experience & D2 Evidence, Controls & Value Brief",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}
